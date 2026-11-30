@@ -609,6 +609,227 @@ describe("TransactionPage", () => {
     expect(group.querySelector(".tx-group__more")).toBeNull();
   });
 
+  it("refreshes relatives every 15 s even when position updates arrive every 10 s", async () => {
+    vi.useFakeTimers();
+    serve(payment({ confirmed: false }));
+    let calls = 0;
+    const standalone = {
+      txid: TXID,
+      stale: false,
+      chunk: 0,
+      parents: [],
+      children: [],
+      chunks: [{ fee: 141, vsize: 141, rate: 1000, txs: [TXID] }],
+      txs: [{ txid: TXID, chunk: 0, time: 1, fee: 141, vsize: 141, block: 0, parents: [] }],
+    };
+    const withChild = {
+      txid: TXID,
+      stale: false,
+      chunk: 0,
+      parents: [],
+      children: [SPENDER],
+      chunks: [
+        { fee: 141, vsize: 141, rate: 1000, txs: [TXID] },
+        { fee: 70, vsize: 141, rate: 496, txs: [SPENDER] },
+      ],
+      txs: [
+        { txid: TXID, chunk: 0, time: 1, fee: 141, vsize: 141, block: 0, parents: [] },
+        { txid: SPENDER, chunk: 1, time: 2, fee: 70, vsize: 141, block: 2, parents: [TXID] },
+      ],
+    };
+    replies[`/app/tx/${TXID}/relatives`] = () => {
+      calls++;
+      return { status: 200, body: calls === 1 ? standalone : withChild };
+    };
+    const el = page(`/tx/${TXID}`);
+    await vi.advanceTimersByTimeAsync(100);
+    const ws = FakeSocket.last();
+    ws.hello({ network: "mainnet" });
+    ws.receive(mempoolMsg(0, { ahead_txs: 10 }, 1000));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls).toBe(1);
+    expect(el.querySelector(".tx-cluster")).toBeNull();
+
+    // Position updates every 10 s with unchanged effective rate must not reset the 15 s poll timer.
+    await vi.advanceTimersByTimeAsync(10_000);
+    ws.receive(mempoolMsg(0, { ahead_txs: 8 }, 1000));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(el.querySelector(".tx-cluster")).not.toBeNull();
+  });
+
+  it("ignores an out-of-order older relatives reply after a newer 404", async () => {
+    serve(payment({ confirmed: false }));
+    const pair = {
+      txid: TXID,
+      stale: false,
+      chunk: 0,
+      parents: [],
+      children: [SPENDER],
+      chunks: [{ fee: 3316, vsize: 267, rate: 12_419, txs: [TXID, SPENDER] }],
+      txs: [
+        { txid: TXID, chunk: 0, time: 1, fee: 141, vsize: 141, block: 0, parents: [] },
+        { txid: SPENDER, chunk: 0, time: 1, fee: 3175, vsize: 126, block: 0, parents: [TXID] },
+      ],
+    };
+    let resolveSlow: ((r: Response) => void) | undefined;
+    let relCalls = 0;
+    const baseFetch = fetchMock.getMockImplementation();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<(url: string) => Promise<Response>>((url) => {
+        if (url === `/app/tx/${TXID}/relatives`) {
+          relCalls++;
+          if (relCalls === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveSlow = resolve;
+            });
+          }
+          if (relCalls === 2) {
+            return Promise.resolve(Response.json({ error: "not in the mempool" }, { status: 404 }));
+          }
+          // Third request fails transiently (500): must not resurrect the stale first reply.
+          return Promise.resolve(Response.json({ error: "unavailable" }, { status: 500 }));
+        }
+        return baseFetch ? baseFetch(url) : Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const el = page(`/tx/${TXID}`);
+    await settle();
+    const ws = FakeSocket.last();
+    ws.hello({ network: "mainnet" });
+    ws.receive(mempoolMsg(0, {}, 12_419));
+    await settle();
+    expect(relCalls).toBe(1);
+
+    // Rate change triggers request #2 (404), aborting request #1.
+    ws.receive(mempoolMsg(0, {}, 13_000));
+    await settle();
+    expect(relCalls).toBe(2);
+
+    // Now the aborted request #1 resolves late with the old cluster.
+    resolveSlow?.(Response.json(pair, { status: 200 }));
+    await settle();
+
+    // Request #3 fails with 500; Cluster must stay unmounted (lastRelatives not repopulated).
+    ws.receive(mempoolMsg(0, {}, 14_000));
+    await settle();
+    expect(relCalls).toBe(3);
+    expect(el.querySelector(".tx-cluster")).toBeNull();
+  });
+
+  it("lets an in-flight relatives refresh finish across the 15 s poll tick", async () => {
+    vi.useFakeTimers();
+    serve(payment({ confirmed: false }));
+    const pair = {
+      txid: TXID,
+      stale: false,
+      chunk: 0,
+      parents: [],
+      children: [SPENDER],
+      chunks: [{ fee: 3316, vsize: 267, rate: 12_419, txs: [TXID, SPENDER] }],
+      txs: [
+        { txid: TXID, chunk: 0, time: 1, fee: 141, vsize: 141, block: 0, parents: [] },
+        { txid: SPENDER, chunk: 0, time: 1, fee: 3175, vsize: 126, block: 0, parents: [TXID] },
+      ],
+    };
+    let resolveSlow: ((r: Response) => void) | undefined;
+    let relCalls = 0;
+    let abortedCount = 0;
+    const baseFetch = fetchMock.getMockImplementation();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url, init) => {
+        if (url === `/app/tx/${TXID}/relatives`) {
+          relCalls++;
+          return new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              abortedCount++;
+              reject(new DOMException("aborted", "AbortError"));
+            });
+            resolveSlow = resolve;
+          });
+        }
+        return baseFetch ? baseFetch(url) : Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const el = page(`/tx/${TXID}`);
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = FakeSocket.last();
+    ws.hello({ network: "mainnet" });
+    ws.receive(mempoolMsg(0, {}, 12_419));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(relCalls).toBe(1);
+
+    // 16 s pass while request #1 is still in flight: the 15 s timer must NOT abort it.
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(relCalls).toBe(1);
+    expect(abortedCount).toBe(0);
+
+    resolveSlow?.(Response.json(pair, { status: 200 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(el.querySelector(".tx-cluster")).not.toBeNull();
+  });
+
+  it("drops a cached cluster after confirmation so a reorg back to mempool waits for a fresh reply", async () => {
+    serve(payment({ confirmed: false }));
+    const pair = {
+      txid: TXID,
+      stale: false,
+      chunk: 0,
+      parents: [],
+      children: [SPENDER],
+      chunks: [{ fee: 3316, vsize: 267, rate: 12_419, txs: [TXID, SPENDER] }],
+      txs: [
+        { txid: TXID, chunk: 0, time: 1, fee: 141, vsize: 141, block: 0, parents: [] },
+        { txid: SPENDER, chunk: 0, time: 1, fee: 3175, vsize: 126, block: 0, parents: [TXID] },
+      ],
+    };
+    let relCalls = 0;
+    const baseFetch = fetchMock.getMockImplementation();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<(url: string) => Promise<Response>>((url) => {
+        if (url === `/app/tx/${TXID}/relatives`) {
+          relCalls++;
+          if (relCalls === 1) return Promise.resolve(Response.json(pair, { status: 200 }));
+          return Promise.resolve(Response.json({ error: "unavailable" }, { status: 500 }));
+        }
+        return baseFetch ? baseFetch(url) : Promise.resolve(new Response("{}", { status: 404 }));
+      }),
+    );
+
+    const el = page(`/tx/${TXID}`);
+    await settle();
+    const ws = FakeSocket.last();
+    ws.hello({ network: "mainnet" });
+    ws.receive(mempoolMsg(0, {}, 12_419));
+    await settle();
+    expect(el.querySelector(".tx-cluster")).not.toBeNull();
+
+    // Confirm at the tip (1 conf, still followed), then reorg back to the mempool;
+    // the next fetch fails with 500 and must NOT reuse the old pair.
+    replies[api(`/tx/${TXID}/status`)] = {
+      status: 200,
+      body: {
+        confirmed: true,
+        block_height: 975_520,
+        block_hash: BLOCK,
+        block_time: 1_794_461_500,
+      },
+    };
+    ws.receive(msg({ state: "confirmed", height: 975_520, hash: BLOCK }));
+    await settle();
+    expect(el.querySelector(".tx-cluster")).toBeNull();
+
+    ws.receive(mempoolMsg(0, {}, 12_419));
+    await settle();
+    expect(relCalls).toBe(2);
+    expect(el.querySelector(".tx-cluster")).toBeNull();
+  });
+
   it("names what replaced it and follows the chain to the newest version", async () => {
     serve(payment({ confirmed: false }));
     const el = page(`/tx/${TXID}`);

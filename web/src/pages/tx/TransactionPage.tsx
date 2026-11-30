@@ -37,6 +37,7 @@ import { type Handover, readHandover } from "../../lib/lookalike";
 import { fetchSummaries } from "../../lib/summary";
 import { type ReplacementLink, type TxMessage, txTopic } from "../../lib/track-topics";
 import { TxLightning } from "../lightning/TxLightning";
+import { Cluster } from "./Cluster";
 import { Code } from "./Code";
 import { CompareLine } from "./Compare";
 import { Flow, type Selection } from "./Flow";
@@ -82,6 +83,10 @@ const CHILD_LINKS_KEPT = 32;
 const REFUSED_RETRY_MS = 60_000;
 /** How long a live socket may say nothing about the transaction before the page checks over HTTP. */
 const QUIET_MS = 5000;
+/** How often `/app/tx/:txid/relatives` refreshes while visible, catching new lower-rate children. */
+const RELATIVES_POLL_MS = 15_000;
+/** Deadline for a single `/app/tx/:txid/relatives` fetch so a stalled socket cannot block polling. */
+const RELATIVES_TIMEOUT_MS = 30_000;
 /** Confirmations after which most services treat a payment as final, and a coinbase's maturity. */
 const SETTLED = 6;
 const MATURE = 100;
@@ -443,24 +448,86 @@ function TransactionView(props: { txid: string }) {
     return s.kind === "replaced" && leftWithParent(s.chain[0], later());
   };
 
-  // Who it is mined with: asked again when its group's rate changes.
+  // Who it is mined with: asked when placed and again whenever its effective rate changes.
+  // Also refreshed on tab return and periodically while visible so lower-rate descendants
+  // entering another chunk still show up (relatives is served from server memory, never the node).
+  // Deliberately not triggered on `blocks`: a block that mines this transaction announces its
+  // block before the `tx:` topic confirms it, which would race a 404 from `/relatives`.
   const relativesKey = () => {
     const s = shownNow();
     return s.kind === "mempool" && s.position ? `${s.position.effectiveRate}` : false;
   };
-  const [relatives] = createRequest(relativesKey, async () => {
-    try {
-      return (
-        parseRelatives(
-          await fetchApp<unknown>(network(), `/tx/${props.txid}/relatives`, {
-            signal: controller.signal,
-            cached: true,
-          }),
-        ) ?? null
-      );
-    } catch {
-      return null;
+  const hasRelatives = createMemo(() => relativesKey() !== false);
+  // Scope both the published cluster and transient-failure fallback to one continuous period of
+  // mempool eligibility, so confirming and later returning via a reorg never resurrects an old
+  // cluster before a fresh snapshot arrives.
+  const [relativesEpoch, setRelativesEpoch] = createSignal(0);
+  let activeEpoch = 0;
+  let lastRelatives: { txid: string; epoch: number; value: Relatives } | undefined;
+  let relativesInFlight: number | null = null;
+  let relativesReqId = 0;
+  const fallbackRelatives = (id: string, epoch: number) =>
+    lastRelatives?.txid === id && lastRelatives.epoch === epoch ? lastRelatives.value : null;
+  const [relativesRes, { refetch: refetchRelatives }] = createRequest(
+    relativesKey,
+    async (_key, signal) => {
+      const id = props.txid;
+      const epoch = activeEpoch;
+      const reqId = ++relativesReqId;
+      relativesInFlight = reqId;
+      const reqAbort = new AbortController();
+      const onParentAbort = () => reqAbort.abort();
+      if (signal.aborted) reqAbort.abort();
+      else signal.addEventListener("abort", onParentAbort, { once: true });
+      const deadline = setTimeout(() => reqAbort.abort(), RELATIVES_TIMEOUT_MS);
+      try {
+        const parsed = parseRelatives(
+          await fetchApp<unknown>(network(), `/tx/${id}/relatives`, { signal: reqAbort.signal }),
+        );
+        if (signal.aborted || reqAbort.signal.aborted || epoch !== activeEpoch) {
+          return { epoch, value: fallbackRelatives(id, epoch) };
+        }
+        if (parsed) lastRelatives = { txid: id, epoch, value: parsed };
+        return { epoch, value: parsed ?? null };
+      } catch (e) {
+        if (signal.aborted || reqAbort.signal.aborted || epoch !== activeEpoch) {
+          return { epoch, value: fallbackRelatives(id, epoch) };
+        }
+        if (isNotFound(e)) {
+          lastRelatives = undefined;
+          return { epoch, value: null };
+        }
+        return { epoch, value: fallbackRelatives(id, epoch) };
+      } finally {
+        clearTimeout(deadline);
+        signal.removeEventListener("abort", onParentAbort);
+        if (relativesInFlight === reqId) relativesInFlight = null;
+      }
+    },
+  );
+  const relatives = () => {
+    const r = relativesRes();
+    return r && r.epoch === relativesEpoch() ? r.value : null;
+  };
+  createEffect(hasRelatives, (active) => {
+    if (!active) {
+      activeEpoch++;
+      lastRelatives = undefined;
+      setRelativesEpoch(activeEpoch);
+      return undefined;
     }
+    const tick = () => {
+      // Coalesce periodic and visibility refreshes while a request is already in flight.
+      if (document.visibilityState === "visible" && relativesInFlight === null) {
+        refetchRelatives();
+      }
+    };
+    const timer = setInterval(tick, RELATIVES_POLL_MS);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
   });
 
   // Each change of state is said once, in words; a position that only moves is not.
@@ -1478,6 +1545,22 @@ function Body(props: {
           </Show>
         </div>
       </div>
+      <Show
+        when={
+          mempool()?.live === true && props.relatives && props.relatives.txs.length > 1
+            ? props.relatives
+            : undefined
+        }
+      >
+        {(r) => (
+          <Cluster
+            relatives={r()}
+            txid={props.tx.txid}
+            blocks={mempool()?.position?.blocks ?? 8}
+            version={props.tx.version}
+          />
+        )}
+      </Show>
       <TxLightning txid={props.tx.txid} confirmed={confirmed()} />
     </>
   );
