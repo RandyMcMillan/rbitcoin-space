@@ -8,6 +8,7 @@ import { MINER_SCRIPT, spending } from "./regtest";
 import { allAnswers, ANSWERS, serveDecode } from "./decode-answers";
 import { frames } from "./layout";
 import { pageFaults } from "./lightning-answers";
+import { smallTargets } from "./targets";
 
 const HEADINGS: Record<string, string> = {
   bolt11: "Lightning invoice",
@@ -28,7 +29,9 @@ const HEADINGS: Record<string, string> = {
 
 /** Decodes `text` from the box, as a reader would, and waits for the result. */
 async function decode(page: Page, text: string, heading: string) {
-  const box = page.getByRole("textbox", { name: "Transaction, invoice, offer, LNURL or address" });
+  const box = page.getByRole("textbox", {
+    name: "Transaction, PSBT, invoice, offer, LNURL or address",
+  });
   await box.fill(text);
   await box.press("Enter");
   await expect(page.getByRole("heading", { level: 2, name: heading })).toBeVisible();
@@ -97,7 +100,7 @@ test.describe("refused", () => {
     await serveDecode(page, () => answer);
     await page.goto("/decode");
     const box = page.getByRole("textbox", {
-      name: "Transaction, invoice, offer, LNURL or address",
+      name: "Transaction, PSBT, invoice, offer, LNURL or address",
     });
     for (const [status, error, said] of [
       [400, "bad checksum", "The checksum fails: a character is wrong or missing"],
@@ -134,7 +137,9 @@ test("the keyboard reaches the box, decodes with Enter and reaches each copy but
 }) => {
   await serveDecode(page, () => ANSWERS["arkade"] ?? {});
   await page.goto("/decode");
-  const box = page.getByRole("textbox", { name: "Transaction, invoice, offer, LNURL or address" });
+  const box = page.getByRole("textbox", {
+    name: "Transaction, PSBT, invoice, offer, LNURL or address",
+  });
   await box.focus();
   await page.keyboard.type("tark1example");
   await page.keyboard.press("Enter");
@@ -142,6 +147,8 @@ test("the keyboard reaches the box, decodes with Enter and reaches each copy but
   await expect(box).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Decode" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Open .psbt file")).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Copy the server key" })).toBeFocused();
 
@@ -267,5 +274,241 @@ test.describe("a raw transaction", () => {
       unsent,
     );
     await expect(page.getByRole("button", { name: /^Broadcast/ })).toBeVisible();
+  });
+});
+
+test.describe("PSBT decoding", () => {
+  // The broadcast page reads the next block's fee rate, which may return 503 on regtest.
+  test.use({ consoleErrorsAllowed: [/status of 503/] });
+
+  const revHex = (h: string) =>
+    Array.from({ length: h.length / 2 }, (_, i) =>
+      h.slice(h.length - 2 - i * 2, h.length - i * 2),
+    ).join("");
+  const u32le = (n: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n >>> 0, 0);
+    return b;
+  };
+  const u64le = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n, 0);
+    return b;
+  };
+  const kv = (type: number, keyData: Buffer, value: Buffer) => {
+    const key = Buffer.concat([Buffer.from([type]), keyData]);
+    return Buffer.concat([Buffer.from([key.length]), key, Buffer.from([value.length]), value]);
+  };
+  const buildSamplePsbt = (prevTxid: string, withUtxo: boolean, finalized = false): Buffer => {
+    const p2wpkh = Buffer.from("0014751e76e8199196d454941c45d1b3a323f1433bd6", "hex");
+    const p2tr = Buffer.from(
+      "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "hex",
+    );
+    const unsigned = Buffer.concat([
+      u32le(2),
+      Buffer.from([1]),
+      Buffer.from(revHex(prevTxid), "hex"),
+      u32le(0),
+      Buffer.from([0]),
+      u32le(0xffff_fffd),
+      Buffer.from([2]),
+      u64le(80_000n),
+      Buffer.from([p2wpkh.length]),
+      p2wpkh,
+      u64le(19_500n),
+      Buffer.from([p2tr.length]),
+      p2tr,
+      u32le(0),
+    ]);
+    const pubkey = Buffer.from(
+      "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "hex",
+    );
+    const outDeriv = Buffer.concat([
+      Buffer.from("deadbeef", "hex"),
+      u32le(0x8000_0054),
+      u32le(0x8000_0000),
+      u32le(0x8000_0000),
+      u32le(1),
+      u32le(0),
+    ]);
+    const inParts: Buffer[] = [];
+    if (withUtxo) {
+      inParts.push(
+        kv(
+          0x01,
+          Buffer.alloc(0),
+          Buffer.concat([u64le(100_000n), Buffer.from([p2tr.length]), p2tr]),
+        ),
+      );
+    }
+    if (finalized) {
+      const sig = Buffer.alloc(64, 0xcd);
+      inParts.push(kv(0x08, Buffer.alloc(0), Buffer.concat([Buffer.from([1, sig.length]), sig])));
+    }
+    const inMap = Buffer.concat([...inParts, Buffer.from([0])]);
+    return Buffer.concat([
+      Buffer.from("70736274ff", "hex"),
+      kv(0x00, Buffer.alloc(0), unsigned),
+      Buffer.from([0]),
+      inMap,
+      Buffer.from([0]),
+      kv(0x02, pubkey, outDeriv),
+      Buffer.from([0]),
+    ]);
+  };
+
+  test("decodes a Base64 PSBT and a .psbt file locally with zero server requests, keeps PSBTs out of the URL, supports opt-in prevout lookup and Broadcast handoff on regtest", async ({
+    page,
+  }) => {
+    const apiHits: string[] = [];
+    page.on("request", (r) => {
+      const p = new URL(r.url()).pathname;
+      if (
+        p.includes("/app/decode") ||
+        p.includes("/app/tx/check") ||
+        p.includes("/api/v1/prevouts")
+      ) {
+        apiHits.push(`${r.method()} ${p}`);
+      }
+    });
+
+    await page.goto("/decode");
+    const psbtWithUtxo = buildSamplePsbt("11".repeat(32), true);
+    await decode(page, psbtWithUtxo.toString("base64"), "PSBT v0");
+    const result = page.locator(".psbt");
+    await expect(result).toContainText("Decoded locally in your browser");
+    await expect(result).toContainText("500 sats");
+    await expect(result).not.toContainText("Own wallet");
+    await expect(result).toContainText("Derivation mismatch");
+    expect(new URL(page.url()).hash).toBe("");
+    expect(apiHits).toStrictEqual([]);
+
+    // Damaged, wrapped, percent-encoded, and zero-width-split PSBT pastes stay local and never hit
+    // /app/decode, /app/tx/check, or the URL fragment.
+    for (const sample of [
+      `{"psbt": "${psbtWithUtxo.toString("base64")}"}`,
+      `{"result": "${psbtWithUtxo.toString("base64")}", "error": null, "id": 1}`,
+      `cHN\u200BidP8BAAoCAAAAAAAAAAAAAA==`,
+      `cHN%E2%80%8BidP8BAAoCAAAAAAAAAAAAAA==%`,
+      `cHN%FF%E2%80%8BidP8BAAoCAAAAAAAAAAAAAA==`,
+      encodeURIComponent(`{"psbt":"${psbtWithUtxo.toString("base64")}"}`),
+      "70736274ff0",
+      "cHNidP8%2BAAA=",
+    ]) {
+      // A fresh page per sample, so the outcome checked is this sample's, not the last one's.
+      // A new history entry: reloading the same one would bring its PSBT back from the state.
+      await page.goto("about:blank");
+      await page.goto("/decode");
+      await expect(page.locator(".psbt, .state--empty")).toHaveCount(0);
+      await page
+        .getByRole("textbox", { name: "Transaction, PSBT, invoice, offer, LNURL or address" })
+        .fill(sample);
+      await page.getByRole("button", { name: "Decode" }).click();
+      await expect(page.locator(".psbt, .state--empty")).toBeVisible();
+      expect(new URL(page.url()).hash).toBe("");
+    }
+    expect(apiHits).toStrictEqual([]);
+
+    // A paste too long for history state is decoded in place and comes back on Forward.
+    await page.goto("about:blank");
+    await page.goto("/decode");
+    const longPaste = `cHNidP8${"A".repeat(300_000)}`;
+    await page
+      .getByRole("textbox", { name: "Transaction, PSBT, invoice, offer, LNURL or address" })
+      .fill(longPaste);
+    await page.getByRole("button", { name: "Decode" }).click();
+    await expect(page.locator(".psbt, .state--empty")).toBeVisible();
+    expect(
+      JSON.stringify(await page.evaluate((): unknown => history.state as unknown)),
+    ).not.toContain("cHNidP");
+    await page.goBack();
+    await expect(page.locator(".psbt, .state--empty")).toHaveCount(0);
+    await page.goForward();
+    await expect(page.locator(".psbt, .state--empty")).toBeVisible();
+    expect(new URL(page.url()).hash).toBe("");
+    expect(apiHits).toStrictEqual([]);
+
+    // Back navigation to a fresh empty /decode history entry clears any stale PSBT (S-12),
+    // including after opening a PSBT via search and replacing it with an uploaded .psbt file.
+    await page.goto("/regtest/blocks");
+    await page.goto("/decode");
+    const psbtA = buildSamplePsbt("22".repeat(32), true).toString("base64");
+    const psbtB = buildSamplePsbt("33".repeat(32), true).toString("base64");
+    const headerSearch = page.getByRole("combobox", { name: "Search" });
+    await headerSearch.fill(psbtA);
+    await headerSearch.press("Enter");
+    await expect(result).toContainText("22222222");
+    await headerSearch.fill(psbtB);
+    await headerSearch.press("Enter");
+    await expect(result).toContainText("33333333");
+    await page.goBack();
+    await expect(result).toContainText("22222222");
+    await page.goBack();
+    await expect(result).toHaveCount(0);
+    await expect(
+      page.getByRole("textbox", { name: "Transaction, PSBT, invoice, offer, LNURL or address" }),
+    ).toHaveValue("");
+
+    // Empty /decode -> search PSBT -> upload file -> Back returns to empty /decode with file cleared.
+    await headerSearch.fill(psbtA);
+    await headerSearch.press("Enter");
+    await expect(result).toContainText("22222222");
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "back-clear.psbt",
+      mimeType: "application/octet-stream",
+      buffer: psbtWithUtxo,
+    });
+    await expect(result).toContainText("back-clear.psbt");
+    await page.goBack();
+    await expect(result).toHaveCount(0);
+    await expect(
+      page.getByRole("textbox", { name: "Transaction, PSBT, invoice, offer, LNURL or address" }),
+    ).toHaveValue("");
+    expect(apiHits).toStrictEqual([]);
+
+    // Uploading a .psbt file missing UTXOs still makes zero requests until the user opts in.
+    const psbtMissing = buildSamplePsbt(chain.txs.script_types, false);
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "regtest-spend.psbt",
+      mimeType: "application/octet-stream",
+      buffer: psbtMissing,
+    });
+    await expect(result).toContainText("regtest-spend.psbt");
+    await expect(result).toContainText("Missing input amounts");
+    expect(apiHits).toStrictEqual([]);
+
+    // Opt-in lookup on Regtest fetches the real confirmed outpoint from the regtest node.
+    await result.getByRole("combobox", { name: "Network" }).selectOption("regtest");
+    await result.getByRole("button", { name: "Look up missing inputs" }).click();
+    await expect(result).toContainText("Found 1 input of 1 on Regtest");
+    expect(apiHits).toStrictEqual(["POST /regtest/api/v1/prevouts"]);
+
+    // Finalized PSBT hands extracted hex to /regtest/tx/push via history state (non-empty textarea).
+    const finalizedPsbt = buildSamplePsbt(chain.txs.script_types, true, true);
+    await decode(page, finalizedPsbt.toString("base64"), "PSBT v0");
+    await result.getByRole("combobox", { name: "Network" }).selectOption("regtest");
+    await result.getByRole("button", { name: "Open in Broadcast" }).click();
+    await expect(page).toHaveURL(/\/regtest\/tx\/push$/);
+    await expect(page.getByRole("textbox", { name: "Signed transaction in hex" })).toHaveValue(
+      /^02000000/,
+    );
+  });
+
+  test.describe("on a phone", () => {
+    test.use({
+      hasTouch: true,
+      ...(process.env["E2E_ENGINE"] === "firefox" ? {} : { isMobile: true }),
+    });
+
+    test("PSBT controls meet touch targets and hold layout at 390 px", async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto("/decode");
+      const psbt = buildSamplePsbt("11".repeat(32), true);
+      await decode(page, psbt.toString("base64"), "PSBT v0");
+      expect(await pageFaults(page)).toStrictEqual([]);
+      expect(await smallTargets(page, ".psbt")).toStrictEqual([]);
+    });
   });
 });

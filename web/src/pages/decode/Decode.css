@@ -3,6 +3,10 @@
     max-width: 52rem;
     padding-block: var(--space-6) var(--space-8);
   }
+  /* A PSBT's inputs, outputs and privacy check need the page's full width. */
+  .dec:has(.psbt) {
+    max-width: var(--page-max);
+  }
   .dec h1 {
     margin-block-end: var(--space-4);
   }
@@ -25,8 +29,23 @@
     overflow-wrap: anywhere;
     word-break: break-all;
   }
-  .dec__go {
+  .dec__form.is-dragging {
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
+  }
+  .dec__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+  }
+  .dec__go,
+  .dec__file {
     min-height: var(--touch);
+  }
+  .dec__file:focus-within {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
   }
   .dec__line,
   .dec-line {

@@ -3,6 +3,7 @@
 import { ApiError, errorMessage } from "../../lib/api";
 import type { Transaction, TxStatus, Vin, Vout } from "../../lib/esplora";
 import { onNetwork, type Network } from "../../lib/network";
+import { mentionsPsbt } from "../decode/psbt-detect";
 import { vsize } from "../tx/tx";
 
 /** The largest transaction broadcast takes, in hex characters (docs/API.md "Broadcast"). */
@@ -22,7 +23,17 @@ export type Pasted =
 
 /** The box's text as a raw transaction: whitespace anywhere is dropped, as when hex wraps. */
 export function readPasted(text: string): Pasted {
-  const hex = text.replaceAll(/\s+/g, "");
+  // Plain hex is a PSBT only when it starts with the magic: `70736274ff` inside a transaction
+  // (an OP_RETURN, say) is data, wherever the paste wraps.
+  const compact = text.replaceAll(/\s+/g, "");
+  const psbt = /^[0-9a-f]*$/i.test(compact) ? /^70736274ff/i.test(compact) : mentionsPsbt(text);
+  if (psbt) {
+    return {
+      kind: "bad",
+      why: "This looks like a PSBT, not a signed transaction. Open it in the Decoder to inspect or extract it locally — it was not sent to the server.",
+    };
+  }
+  const hex = compact;
   if (hex === "") return { kind: "empty" };
   if (!/^[0-9a-fA-F]+$/.test(hex)) return { kind: "bad", why: "Not hex" };
   if (hex.length % 2 === 1) return { kind: "bad", why: "Odd number of hex digits" };
