@@ -183,7 +183,35 @@ impl Esplora {
 
     /// Calls `route` and returns the answer undecoded, whatever its status.
     /// Errors only on transport failure, timeout or the size cap.
+    ///
+    /// A transaction's status is `404` when the node has no such transaction, as before rbitcoin
+    /// 0.10.0, which answers `200 {"confirmed":false}` for a txid it never saw.
     pub async fn raw(&self, route: &Route) -> Result<RawResponse, Error> {
+        let answer = self.send(route).await?;
+        let &Route::TxStatus { txid, asof: None } = route else {
+            return Ok(answer);
+        };
+        let unconfirmed = answer.status == StatusCode::OK
+            && serde_json::from_slice::<TxStatus>(&answer.body).is_ok_and(|s| !s.confirmed);
+        if !unconfirmed {
+            return Ok(answer);
+        }
+        // Output 0's spend is a few bytes, and still `404` for a transaction the node lacks.
+        let probe = Route::TxOutspend {
+            txid,
+            vout: 0,
+            asof: None,
+        };
+        let held = self.send(&probe).await?;
+        if held.status != StatusCode::OK {
+            return Ok(held);
+        }
+        // It exists, but a block between the two reads may have confirmed it, and neither the
+        // node's unknown nor its mempool answer carries a tip to tell: ask again.
+        self.send(route).await
+    }
+
+    async fn send(&self, route: &Route) -> Result<RawResponse, Error> {
         if route.is_internal() && !self.has_internal() {
             return Err(Error::InternalUnavailable);
         }

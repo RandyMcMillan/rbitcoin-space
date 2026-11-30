@@ -175,6 +175,9 @@ async fn unix_mock(handler: impl Fn(&Req) -> Reply + Send + Sync + 'static) -> (
     (path, log)
 }
 
+/// A txid no fixture has.
+const NEVER_SEEN: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/esplora")
@@ -185,6 +188,13 @@ fn fixture(name: &str) -> Vec<u8> {
 /// Serves recorded responses at the paths they were recorded from.
 fn fixtures(req: &Req) -> Reply {
     let path = req.path.strip_prefix("/api").unwrap();
+    // rbitcoin 0.10.0: an unknown txid's status is unconfirmed; only its outspends say it is unknown.
+    if path == format!("/tx/{NEVER_SEEN}/status") {
+        return Reply::new(200, r#"{"confirmed":false}"#);
+    }
+    if path == "/tx/2d8b65963e039a9115207e4f7e73509235ab61dbf622979ba9465bb5f719cb97/outspend/0" {
+        return Reply::new(200, r#"{"spent":false}"#);
+    }
     let name = match path {
         "/tx/b75ca3106ed100521aa50e3ec267a06431c6319538898b25e1b757a5736f5fb4" => {
             "mainnet/tx-coinbase.json"
@@ -339,6 +349,10 @@ async fn decodes_transactions() {
         !un.status.confirmed && un.status.block_height.is_none() && un.status.block_hash.is_none()
     );
     assert!(!c.tx_status(un_id, None).await.unwrap().value.confirmed);
+    assert!(matches!(
+        c.tx_status(txid(NEVER_SEEN), None).await,
+        Err(Error::NotFound)
+    ));
 
     let raw = c.tx_raw(sw.txid).await.unwrap().value;
     assert_eq!(raw.compute_txid(), sw.txid);
@@ -430,6 +444,62 @@ async fn decodes_blocks_addresses_and_mempool() {
     let fees = c.fee_estimates().await.unwrap().value;
     assert!(fees[&1] >= fees[&144]);
     assert_eq!(c.mempool_recent().await.unwrap().value.len(), 10);
+}
+
+#[tokio::test]
+async fn a_status_asked_across_a_new_block_is_read_again_after_the_probe() {
+    // Unknown at first, confirmed in TIP_B by the time its output is asked.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a = asked.clone();
+    let id = "2d8b65963e039a9115207e4f7e73509235ab61dbf622979ba9465bb5f719cb97";
+    let (url, log) = tcp_mock(move |r| match r.path.strip_prefix("/api").unwrap() {
+        p if p == format!("/tx/{id}/status") && a.fetch_add(1, Ordering::SeqCst) == 0 => {
+            // Unstamped, as the node answers a txid it never stored.
+            Reply::new(200, r#"{"confirmed":false}"#)
+        }
+        p if p == format!("/tx/{id}/status") => Reply::new(
+            200,
+            format!(r#"{{"confirmed":true,"block_height":975510,"block_hash":"{TIP_B}"}}"#),
+        )
+        .stamped(TIP_B, 975_510),
+        p if p == format!("/tx/{id}/outspend/0") => {
+            Reply::new(200, r#"{"spent":false}"#).stamped(TIP_B, 975_510)
+        }
+        _ => Reply::new(404, "Not Found"),
+    })
+    .await;
+    let c = Esplora::new(&url).unwrap();
+    let s = c.tx_status(txid(id), None).await.unwrap().value;
+    assert_eq!((s.confirmed, s.block_height), (true, Some(975_510)));
+    assert_eq!(
+        log.paths(),
+        [
+            format!("/api/tx/{id}/status"),
+            format!("/api/tx/{id}/outspend/0"),
+            format!("/api/tx/{id}/status")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_status_at_a_block_is_never_probed_and_a_failed_probe_is_passed_on() {
+    let id = "2d8b65963e039a9115207e4f7e73509235ab61dbf622979ba9465bb5f719cb97";
+    let (url, log) = tcp_mock(move |r| match r.path.strip_prefix("/api").unwrap() {
+        p if p.starts_with(&format!("/tx/{id}/status")) => {
+            Reply::new(200, r#"{"confirmed":false}"#).stamped(TIP_A, 975_509)
+        }
+        p if p == format!("/tx/{id}/outspend/0") => Reply::new(503, "chain view moved"),
+        _ => Reply::new(404, "Not Found"),
+    })
+    .await;
+    let c = Esplora::new(&url).unwrap();
+    let at = c.tx_status(txid(id), Some(TIP_A.parse().unwrap())).await;
+    assert!(!at.unwrap().value.confirmed);
+    assert_eq!(log.paths(), [format!("/api/tx/{id}/status?asof={TIP_A}")]);
+    assert_eq!(
+        c.tx_status(txid(id), None).await.unwrap_err(),
+        Error::ChainViewMoved
+    );
 }
 
 #[tokio::test]

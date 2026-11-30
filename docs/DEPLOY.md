@@ -32,7 +32,7 @@ After that, [the reference](#reference): health, the data directory, the first s
 
 ### The node
 
-rbitcoin **`nightly-20261122`** (commit `e0b2c68`) or later, the build this release is tested against; the compose file pins it by digest. A v0.9.2 node is not supported: it answers the explorer's scripthash questions with empty histories ([`RBITCOIN.md`](RBITCOIN.md)). Coming from explorer 0.5.0, [upgrade in order](#upgrading-from-050). The compose file runs a node for you; if you bring your own, it needs these switched on:
+rbitcoin **`nightly-20261122`** (commit `e0b2c68`) or later. This release is tested against **`0.10.0`** (commit `c04e9fc`), which the compose file pins by digest. A v0.9.2 node is not supported: it answers the explorer's scripthash questions with empty histories ([`RBITCOIN.md`](RBITCOIN.md)). Coming from explorer 0.5.0, [upgrade in order](#upgrading-from-050). The compose file runs a node for you; if you bring your own, it needs these switched on:
 
 | Flag | The explorer uses it for | Without it |
 |---|---|---|
@@ -64,7 +64,7 @@ More than 1,024 open pages at once: see [many WebSockets](#many-websockets).
 
 ## Same host, with the compose file
 
-[`deploy/compose.yml`](../deploy/compose.yml) runs rbitcoin `nightly-20261122` and the server side by side:
+[`deploy/compose.yml`](../deploy/compose.yml) runs rbitcoin `0.10.0` and the server side by side:
 
 ```text
  internet ── reverse proxy (TLS) ──► server :8080 ─┬─ unix socket ──► node  Esplora
@@ -827,7 +827,7 @@ docker compose stop server &&
 
 Each step runs only when the one before it succeeded, the restore of every file included.
 
-What was observed between the backup and the rollback is lost. Without a backup, delete each network's `.sqlite` file: the old release starts empty and backfills. Going back to 0.5.0 from a later release also needs nodes it agrees with ([below](#upgrading-from-050)). Without a migration, only the image changes.
+What was observed between the backup and the rollback is lost. Without a backup, delete each network's `.sqlite` file: the old release starts empty and backfills. Going back to 0.5.0 from a later release also needs nodes it agrees with ([below](#upgrading-from-050)). The old release's compose file also pins its older node, which cannot open a store a newer node has written (rbitcoin `0.10.0` writes schema 31, which `nightly-20261122` refuses): to keep the running node, set `RBITCOIN_IMAGE` in `.env` to its image before the rollback, and end with `docker compose up -d --no-deps server` instead of `docker compose up -d`. Without a migration, only the image changes.
 
 #### Upgrading from 0.5.0
 
@@ -840,10 +840,10 @@ Discovery checks sizes by hash, sees every script as small and keeps nothing; th
 
 1. Back up every network's store ([the data directory](#the-data-directory)).
 2. Stop the explorer: `docker compose stop server`.
-3. Upgrade the node to `nightly-20261122` or later and start it alone. With the compose file, check out the release after 0.5.0 (`git fetch --depth 1 origin tag "v$VERSION" && git checkout "v$VERSION"`), keep `RBITCOIN_IMAGE` unset in `.env` (or set it to such a build), check that `docker compose config --images` lists `ghcr.io/rbitcoin-org/rbitcoin:nightly-20261122@sha256:1a7208ea757c7b2b605f5cfda7a0b483f75fba9bd54de9639e955859c5d34d7a` or a later build, then run `docker compose up -d node`. A node [on another host](#the-node-on-another-host) or [in another compose project](#the-node-in-another-compose-project) is upgraded where it runs. Its first start moves its store from schema 28 (or 27) to 30, one way: an older node will not open it afterwards. Wait until it is synced and `docker compose logs node` shows its Esplora listening.
-4. With every network's node upgraded, set `SERVER_IMAGE` to the release after 0.5.0 (or later, never 0.5.0; or a [`master` image](#images-of-master) from the same commit on) and start it alone: `docker compose up -d server`. Check `curl -s http://127.0.0.1:8080/healthz`: a release's `version` is above `0.5.0`; a `master` image keeps `0.5.0` until that release, so check its `revision` instead, which is the commit its image was built from and must be the one whose compose file pins `nightly-20261122`.
+3. Upgrade the node to `nightly-20261122` or later and start it alone. With the compose file, check out the release after 0.5.0 (`git fetch --depth 1 origin tag "v$VERSION" && git checkout "v$VERSION"`), keep `RBITCOIN_IMAGE` unset in `.env` (or set it to such a build), check that `docker compose config --images` lists `ghcr.io/rbitcoin-org/rbitcoin:nightly-20261122@sha256:1a7208ea757c7b2b605f5cfda7a0b483f75fba9bd54de9639e955859c5d34d7a` or a later build, then run `docker compose up -d node`. A node [on another host](#the-node-on-another-host) or [in another compose project](#the-node-in-another-compose-project) is upgraded where it runs. Its first start moves its store from schema 28 (or 27) to 30, or to 31 on rbitcoin `0.10.0`, one way: an older node will not open it afterwards. Wait until it is synced and `docker compose logs node` shows its Esplora listening.
+4. With every network's node upgraded, set `SERVER_IMAGE` to the release after 0.5.0 (or later, never 0.5.0; or a [`master` image](#images-of-master) from the same commit on) and start it alone: `docker compose up -d server`. Check `curl -s http://127.0.0.1:8080/healthz`: a release's `version` is above `0.5.0`; a `master` image keeps `0.5.0` until that release, so check its `revision` instead, which is the commit its image was built from and must be one whose compose file pins `nightly-20261122` or later.
 
-**Going back to 0.5.0** needs a node that reads reversed scripthashes on every network, and a node store already at schema 30 cannot be opened by one: that means re-syncing each node from an empty directory on the older build, which takes hours to days. Keep the explorer stopped until every network has a node that matches it, and take the newer build out of `.env` first (`RBITCOIN_IMAGE`, if step 3 set it there), or compose puts the newer node back. Then [roll back](#upgrading) with the backup from step 1, with one change: end with `docker compose up -d --no-deps server` instead of `docker compose up -d`, so the command starts the explorer alone and cannot replace a node you have just synced. If either explorer ran against a node it disagrees with, restore that backup too, with the explorer stopped.
+**Going back to 0.5.0** needs a node that reads reversed scripthashes on every network, and a node store already at schema 30 or 31 cannot be opened by one: that means re-syncing each node from an empty directory on the older build, which takes hours to days. Keep the explorer stopped until every network has a node that matches it, and take the newer build out of `.env` first (`RBITCOIN_IMAGE`, if step 3 set it there), or compose puts the newer node back. Then [roll back](#upgrading) with the backup from step 1, with one change: end with `docker compose up -d --no-deps server` instead of `docker compose up -d`, so the command starts the explorer alone and cannot replace a node you have just synced. If either explorer ran against a node it disagrees with, restore that backup too, with the explorer stopped.
 
 #### Images of `master`
 
@@ -970,7 +970,7 @@ Read [the log](#watching-it) and `/readyz`.
 | The disk filled: no new rows, audits or mempool chart; `/readyz` `store` `failing` | `store_write_failed` with `disk_full`; `block_rows_failed` with `store` | Free space. No restart needed: the next write logs `store_write_recovered`. Block rows are filled in; missed mempool minutes are a gap |
 | `/readyz` `store` `failing`, other reasons | `store_write_failed` with `read_only` (a read-only mount, or not owned by uid 65532), `corrupt`, `busy` (another process holds the lock, such as a long backup) or `io` | `read_only`: fix the mount or ownership, then `docker compose restart server`. `corrupt`: [restore a backup](#the-data-directory) or delete the file. `busy`: let the other process finish |
 | `docker compose up` or a pull hangs on a host nobody is logged in to | | A Docker credential helper (`credsStore` in `~/.docker/config.json`) waits for an unlock prompt. The release image needs no login: pull with `DOCKER_CONFIG` pointing at a directory whose `config.json` sets no `credsStore` |
-| `docker pull` from ghcr.io does not work at all | | Load the rbitcoin image another way and set `RBITCOIN_IMAGE=ghcr.io/rbitcoin-org/rbitcoin:nightly-20261122`: a loaded image has no digest to match the compose file's pin |
+| `docker pull` from ghcr.io does not work at all | | Load the rbitcoin image another way and set `RBITCOIN_IMAGE=ghcr.io/rbitcoin-org/rbitcoin:0.10.0`: a loaded image has no digest to match the compose file's pin |
 | `failed to bind host port 127.0.0.1:8080/tcp: address already in use` | Nothing: the server never started | Set `HTTP_PUBLISH` to a free port, and point the proxy at it |
 | The disk fills with logs | | The compose file's `local` driver rotates (100 MB a container). A container started another way uses `json-file`, which does not: add `--log-driver local` |
 
