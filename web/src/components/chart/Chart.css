@@ -46,6 +46,9 @@
   .chart__when {
     font-weight: var(--weight-bold);
   }
+  .chart__when--span {
+    font-variant-numeric: tabular-nums slashed-zero;
+  }
   .chart__values {
     display: flex;
     flex-wrap: wrap;
@@ -90,6 +93,12 @@
   /* The figure's baseline is the shown figure's: an unsigned reading's signed reserve is empty,
      and the grid would take its bottom edge for one, lifting the figure above its name. */
   .chart__now {
+    align-self: baseline;
+  }
+  /* A lane reading's forms take the same cell as the figure's reserve, on its baseline, not the
+     row under it. */
+  .chart__figure > .chart__stack {
+    grid-area: 1 / 1;
     align-self: baseline;
   }
   .chart__figure::before,
@@ -278,6 +287,38 @@
   }
   .chart__mark--2 {
     fill: var(--series-2);
+  }
+  /* A lane of counts under the plot (ChartLane): its colours are the page's, by layer. */
+  .chart__lane-at {
+    fill: color-mix(in srgb, var(--color-text) 8%, transparent);
+  }
+  /* The span read, on a line of its own under the points' readout. */
+  .chart__lane-readout {
+    flex: 1 1 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    margin: var(--space-1) 0 0;
+  }
+  /* A lane whose counts have not come: its room held, nothing shown. */
+  .chart__lane--pending {
+    visibility: hidden;
+  }
+  .chart__stack {
+    display: inline-grid;
+    justify-items: start;
+  }
+  .chart__stack > * {
+    grid-area: 1 / 1;
+  }
+  .chart__stack-form {
+    visibility: hidden;
+  }
+  .chart__lane-zero {
+    stroke: var(--color-line-strong);
+    stroke-width: 1;
+    shape-rendering: crispEdges;
   }
 
   .chart__caption {
