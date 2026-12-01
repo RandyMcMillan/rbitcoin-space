@@ -545,6 +545,8 @@ Who mined each block, each pool's share, the network's hashrate and difficulty o
 | `GET /api/v1/mining/blocks/sizes-weights/:interval` | `{sizes: [{avgHeight, timestamp, avgSize}], weights: [{avgHeight, timestamp, avgWeight}]}` | yes |
 | `GET /api/v1/mining/blocks/timestamp/:timestamp` | `{height, hash, timestamp}`: the newest block stamped at or before a Unix time, its time as ISO 8601 | no: one indexed read |
 
+**Each block's pool,** for the mining page's weave, is a route of our own: `GET /app/mining/blocks/pools/:interval` (each network's `/app`) answers `[[timestamp, height, poolId]]`, lowest height first, the pool by the list's id as in `pools/:interval`. It takes only `24h`, `3d`, `1w` and `1m`, since a year would be 52,560 rows; a longer interval is `400 interval too long for a block each`. It lists at most 10,000 blocks (`MAX_BLOCK_POOLS`): mainnet's month is about 4,320, so that is a month of blocks coming 2.3 times as fast, about 250 KB. A period holding more (a test network's minimum-difficulty bursts) is `422 too many blocks in the period for a block each`, with the coverage headers and `Cache-Control: no-store`: a valid request this route will not serve, so draw the shares from `pools/:interval` instead, as the page does. It is one indexed read of the period's rows that stops one past the cap, so a longer run is never read whole, kept in memory and refreshed with the answers above, the refusal too, so it answers again once the period holds fewer.
+
 Hashrates are whole hashes a second and can pass 2⁶⁴ (mainnet's is about 9.5 × 10²⁰), so they are written as integers of up to 39 digits, as the reference writes them. Read them as floating point.
 
 #### Parameters
@@ -555,11 +557,12 @@ Hashrates are whole hashes a second and can pass 2⁶⁴ (mainnet's is about 9.5
 
 #### Coverage
 
-The table is only as complete as the backfill ([`STORE.md`](STORE.md#backfill)), and on a fresh install it is still filling in, newest first. Every answer rests only on the run of rows from the tip down to the first missing height; rows below a gap are left out, so a chart never shows a hole as a dip. Three headers say how far an answer reaches, exposed to cross-origin callers like the chain-tip headers:
+The table is only as complete as the backfill ([`STORE.md`](STORE.md#backfill)), and on a fresh install it is still filling in, newest first. Every answer rests only on the run of rows from the tip down to the first missing height; rows below a gap are left out, so a chart never shows a hole as a dip. Four headers say how far an answer reaches and which computation it came from, exposed to cross-origin callers like the chain-tip headers:
 
 | Header | Value |
 |---|---|
 | `X-Data-From-Height`, `X-Data-From-Time` | The earliest block the answer includes, and its timestamp (Unix seconds). Absent when it includes none |
+| `X-Data-Snapshot` | The computation the answer came from, as its time in microseconds since 1970. Answers computed together (an interval's five block series; every pool's statistics and weekly shares) carry the same one; a refresh gives new ones even when the tip has not moved, since a period's start moves with the clock. Compare it, not the tip, before joining two answers |
 | `X-Data-Complete` | `true` when the answer covers the whole period asked for: the stored history begins before the period does (with the genesis block for `all`, a pool's statistics and its blocks); `false` otherwise. Judged by the first stored block's timestamp, so where timestamps run out of order at the very start of the stored history, a lower height not yet stored may be stamped inside the period: the answer then says `true` while missing it, until the backfill or the clock moves past it. The `lastEstimatedHashrate` fields and a pool's `estimatedHashrate` follow the same rule |
 
 A chart can then say "data from … onward" instead of drawing a false zero. Fee rates exist only for rated rows, the last year by default: a fee-rate point appears only when every block in it is rated, so an average of some is never presented as the whole, and a gap leaves `X-Data-Complete` `false`. A timestamp before the stored history is `404` (`no indexed block at or before that time`) rather than a wrong block. `reward-stats` starts at the stored history when asked for more (`startBlock` says where).
