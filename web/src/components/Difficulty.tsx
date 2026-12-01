@@ -26,11 +26,13 @@ const BEHIND_TRIES = 4;
 
 /**
  * The period's progress bar and the expected, next and previous change. Fetched once, then again
- * whenever `tip` moves. On a network that never retargets it says so instead.
+ * whenever `tip` moves. On a network that never retargets it says so instead. `picture` draws the
+ * period in the bar's place, from the hash of the tip the answer shown is as of.
  */
 export function DifficultyAdjustment(props: {
   network: Network;
   tip: Accessor<string | undefined>;
+  picture?: Picture;
 }) {
   return (
     <Show
@@ -42,10 +44,13 @@ export function DifficultyAdjustment(props: {
         </p>
       }
     >
-      <Adjustment network={props.network} tip={props.tip} />
+      <Adjustment network={props.network} tip={props.tip} picture={props.picture} />
     </Show>
   );
 }
+
+/** Draws the period from the hash of the tip the answer shown is as of. */
+type Picture = (tip: Accessor<string | undefined>) => JSX.Element;
 
 function Stat(props: { label: string; children: JSX.Element }) {
   return (
@@ -56,7 +61,11 @@ function Stat(props: { label: string; children: JSX.Element }) {
   );
 }
 
-function Adjustment(props: { network: Network; tip: Accessor<string | undefined> }) {
+function Adjustment(props: {
+  network: Network;
+  tip: Accessor<string | undefined>;
+  picture?: Picture | undefined;
+}) {
   const now = useNow();
   const [data, setData] = createSignal<Reply>();
   const [error, setError] = createSignal<unknown>();
@@ -65,6 +74,7 @@ function Adjustment(props: { network: Network; tip: Accessor<string | undefined>
   let behindTries = 0;
   /** The tip the shown answer is as of. */
   let answeredAt: string | undefined;
+  const [answerTip, setAnswerTip] = createSignal<string>();
 
   /** Asked once already: later asks follow a new tip, which a cached answer would predate. */
   let asked = false;
@@ -86,11 +96,19 @@ function Adjustment(props: { network: Network; tip: Accessor<string | undefined>
     ).then(
       ({ value, tip }) => {
         if (c.signal.aborted) return;
+        // The figures and the tip they are as of move together, and only for a reply that reads:
+        // one that does not leaves both as they were.
         if (isDifficultyAdjustment(value)) {
           setData(value);
           setError(undefined);
+          answeredAt = tip?.hash;
+          setAnswerTip(tip?.hash);
+          // From the page's cache, with no tip: a picture drawn by the tip's hash needs one now.
+          if (!tip && !fresh && props.picture) {
+            load();
+            return;
+          }
         } else setError(new Error("The server sent a reply that could not be read."));
-        answeredAt = tip?.hash;
         // The answer is as of an older tip than the strip shows: the server is still recomputing.
         const want = props.tip();
         if (want && tip && tip.hash !== want && behindTries < BEHIND_TRIES) {
@@ -140,16 +158,19 @@ function Adjustment(props: { network: Network; tip: Accessor<string | undefined>
     >
       {/* The home page shows the count and figures only: the sentence stays in the title. */}
       <figure class="difficulty__period" title={paceTitle()}>
-        <div class="difficulty__bar">
-          <span
-            class={["difficulty__done", { "difficulty__done--loading": !d() }]}
-
-            style={{ "--p": String(progress()) }}
-          />
-          <Show when={d()}>
-            <span class="difficulty__pace" style={{ "--p": String(pace()) }} />
-          </Show>
-        </div>
+        {props.picture ? (
+          props.picture(answerTip)
+        ) : (
+          <div class="difficulty__bar">
+            <span
+              class={["difficulty__done", { "difficulty__done--loading": !d() }]}
+              style={{ "--p": String(progress()) }}
+            />
+            <Show when={d()}>
+              <span class="difficulty__pace" style={{ "--p": String(pace()) }} />
+            </Show>
+          </div>
+        )}
         <figcaption class="difficulty__caption">
           <span class="num difficulty__count">
             <Show when={d()}>{(a) => <>{periodText(a())}</>}</Show>
