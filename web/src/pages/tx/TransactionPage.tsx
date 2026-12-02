@@ -6,12 +6,14 @@ import {
   For,
   Match,
   onCleanup,
+  onSettled,
   Show,
   Switch,
+  untrack,
 } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Amount, Sats } from "../../components/Amount";
-import type { StripMark } from "../../components/strip/mark";
+import { createMarkSlot, type OfferMark, type StripMark } from "../../components/strip/mark";
 import { PageStrip } from "../../components/strip/PageStrip";
 import { FeeRate } from "../../components/FeeRate";
 import { Note } from "../../components/Note";
@@ -97,7 +99,7 @@ export default function TransactionPage() {
   const id = () => (isTxid(params.txid) ? params.txid.toLowerCase() : null);
   usePageTitle(() => (id() ? `Transaction ${truncateMiddle(id() ?? "")}` : "Transaction"));
   // Where it is, on the block strip above the page: set by the page once it knows.
-  const [mark, setMark] = createSignal<StripMark>();
+  const [mark, offerMark] = createMarkSlot();
   return (
     <>
       <Show when={id()}>
@@ -109,7 +111,7 @@ export default function TransactionPage() {
           keyed
           fallback={<BadInput value={params.txid} />}
         >
-          {(key) => <TransactionView txid={key.slice(key.indexOf("/") + 1)} onMark={setMark} />}
+          {(key) => <TransactionView txid={key.slice(key.indexOf("/") + 1)} onMark={offerMark} />}
         </Show>
       </div>
     </>
@@ -144,7 +146,7 @@ function BadInput(props: { value: string }) {
 function TransactionView(props: {
   txid: string;
   /** Says where it is on the page's block strip, or nothing. */
-  onMark: (mark: StripMark | undefined) => void;
+  onMark: OfferMark;
 }) {
   const network = useNetwork();
   const [tx, { refetch }] = createApi<Transaction>(() => `/tx/${props.txid}`, { cached: true });
@@ -199,11 +201,10 @@ function TransactionView(props: {
   const live = createMemo(() => liveness(model(), socket(), quiet()));
   const shownNow = createMemo(() => shown(model(), live() === "live"));
   createEffect(
-    () => tx.state,
-    () => {
-      const t = ready();
+    () => [ready(), missing()] as const,
+    ([t, gone]) => {
       if (t) setModel((m) => answered(m, t.status, txAsked, txReq));
-      else if (missing()) setModel((m) => answered(m, "missing", txAsked, txReq));
+      else if (gone) setModel((m) => answered(m, "missing", txAsked, txReq));
     },
   );
 
@@ -271,11 +272,12 @@ function TransactionView(props: {
     }
     checking = true;
     again = false;
-    const asked = model().clock;
+    // As of the ask: a poll's first check starts inside an effect's callback.
+    const asked = untrack(model).clock;
     const req = ++requests;
     try {
       try {
-        const next = await fetchApi<TxStatus>(network(), `/tx/${props.txid}/status`, {
+        const next = await fetchApi<TxStatus>(untrack(network), `/tx/${props.txid}/status`, {
           signal: controller.signal,
         });
         setModel((m) => answered(m, next, asked, req));
@@ -370,8 +372,9 @@ function TransactionView(props: {
   createEffect(
     () => shownNow().kind,
     (kind) => {
-      if (missing() && (kind === "mempool" || kind === "confirmed")) {
-        txAsked = model().clock;
+      // As the kind changes: whether it was missing then, and the clock it is asked at.
+      if (untrack(missing) && (kind === "mempool" || kind === "confirmed")) {
+        txAsked = untrack(model).clock;
         txReq = ++requests;
         refetch();
       }
@@ -405,10 +408,14 @@ function TransactionView(props: {
   };
   // The page's own abort signal, not the request's: an answer a newer request replaced still
   // records what it learned in the model.
-  const [replacements] = createRequest(replacementsKey, async () => {
+  const replacementsAsk = () => {
+    const k = replacementsKey();
+    return k !== false && ([network(), k] as const);
+  };
+  const [replacements] = createRequest(replacementsAsk, async ([n]) => {
     try {
       const r = parseReplacements(
-        await fetchApp<unknown>(network(), `/tx/${props.txid}/replacements`, {
+        await fetchApp<unknown>(n, `/tx/${props.txid}/replacements`, {
           signal: controller.signal,
           cached: true,
         }),
@@ -480,8 +487,11 @@ function TransactionView(props: {
   const fallbackRelatives = (id: string, epoch: number) =>
     lastRelatives?.txid === id && lastRelatives.epoch === epoch ? lastRelatives.value : null;
   const [relativesRes, { refetch: refetchRelatives }] = createRequest(
-    relativesKey,
-    async (_key, signal) => {
+    () => {
+      const k = relativesKey();
+      return k !== false && ([network(), k] as const);
+    },
+    async ([n], signal) => {
       const id = props.txid;
       const epoch = activeEpoch;
       const reqId = ++relativesReqId;
@@ -493,7 +503,7 @@ function TransactionView(props: {
       const deadline = setTimeout(() => reqAbort.abort(), RELATIVES_TIMEOUT_MS);
       try {
         const parsed = parseRelatives(
-          await fetchApp<unknown>(network(), `/tx/${id}/relatives`, { signal: reqAbort.signal }),
+          await fetchApp<unknown>(n, `/tx/${id}/relatives`, { signal: reqAbort.signal }),
         );
         if (signal.aborted || reqAbort.signal.aborted || epoch !== activeEpoch) {
           return { epoch, value: fallbackRelatives(id, epoch) };
@@ -553,16 +563,21 @@ function TransactionView(props: {
     if (is && was !== true) say(LEFT_WITH_PARENT);
   });
   const [reorged, setReorged] = createSignal<number>();
-  createEffect(shownNow, (after, before) => {
-    if (!before) return;
-    const said = sayChange(before, after, childNow());
-    if (said !== undefined) say(said);
-    if (after.kind === "confirmed") {
-      setReorged(undefined);
-    } else if (after.kind === "mempool" && before.kind === "confirmed") {
-      setReorged(before.height);
-    }
-  });
+  createEffect(
+    () => [shownNow(), childNow()] as const,
+    ([after, child], prev) => {
+      const before = prev?.[0];
+      // Only a change of state is said; one of `child` alone is the effect above's.
+      if (!before || before === after) return;
+      const said = sayChange(before, after, child);
+      if (said !== undefined) say(said);
+      if (after.kind === "confirmed") {
+        setReorged(undefined);
+      } else if (after.kind === "mempool" && before.kind === "confirmed") {
+        setReorged(before.height);
+      }
+    },
+  );
 
   const topic = txTopic(props.txid);
   return (
@@ -816,7 +831,7 @@ function Body(props: {
   spends: () => Outspend[] | null | undefined;
   spendsTip: () => ChainTip | undefined;
   /** Says where it is on the page's block strip, or nothing. */
-  onMark: (mark: StripMark | undefined) => void;
+  onMark: OfferMark;
   /** The height of the block that held it, when a reorganisation sent it back to the mempool. */
   reorged: number | undefined;
   /** What it replaced, as far as the server remembers. */
@@ -1011,16 +1026,23 @@ function Body(props: {
     if (!judged() || props.spends() === undefined) return false;
     return `${at?.block_height}:${at?.block_hash}`;
   };
-  const [verdict] = createRequest(verdictKey, async (key, signal) => {
+  // Its rate and parents never change for one transaction: they ride along, asking nothing more.
+  const verdictAsk = () => {
+    const k = verdictKey();
+    return (
+      k !== false && ([network(), k, rate(), parentsOf(props.tx.vin ?? []).join(" ")] as const)
+    );
+  };
+  const [verdict] = createRequest(verdictAsk, async ([n, key, own, parents], signal) => {
     const [h = "", block = ""] = key.split(":");
     const height = Number(h);
     try {
       return await judgeFee({
-        rate: rate(),
+        rate: own,
         block,
         height,
-        parents: parentsOf(props.tx.vin ?? []),
-        summary: async () => (await fetchSummaries(network(), [block], signal)).get(block),
+        parents: parents === "" ? [] : parents.split(" "),
+        summary: async () => (await fetchSummaries(n, [block], signal)).get(block),
         // Spends answered before this block was known (asked as it arrived, before a live
         // confirmation, or while another block held it at this height) cannot show a child mined
         // in it: they are asked again.
@@ -1030,11 +1052,11 @@ function Body(props: {
           const sameLoad = props.tx.status.block_hash === block;
           return sameLoad && tip !== undefined && tip.height >= height
             ? { value, tip }
-            : fetchStamped<Outspend[]>(network(), `/tx/${props.tx.txid}/outspends`, {
+            : fetchStamped<Outspend[]>(n, `/tx/${props.tx.txid}/outspends`, {
                 signal,
               });
         },
-        status: (txid) => fetchStamped<TxStatus>(network(), `/tx/${txid}/status`, { signal }),
+        status: (txid) => fetchStamped<TxStatus>(n, `/tx/${txid}/status`, { signal }),
       });
     } catch {
       return undefined;
@@ -1086,36 +1108,31 @@ function Body(props: {
       : `${groupDigits(p.aheadTxs)} tx${p.aheadTxs === 1 ? "" : "s"} ahead`;
   // Where it is on the block strip above the page: its projected block, at its depth there in the
   // fee colour of the group it will be mined with, or its own block once mined.
-  createEffect(
-    (): StripMark | undefined => {
-      const st = status();
-      const subject = props.tx.txid;
-      if (confirmed() && st?.block_height !== undefined && st.block_hash !== undefined) {
-        const height = st.block_height;
-        return {
-          subject,
-          at: { height, hash: st.block_hash },
-          title: "This transaction",
-          // Counted from the strip's own tip, which moves on after the page stops following.
-          detail: (top: number) => confirmationsLine(Math.max(1, top - height + 1)),
-        };
-      }
-      const p = mempool()?.position;
-      if (!p || props.liveness === "off") return undefined;
+  const mark = createMemo((): StripMark | undefined => {
+    const st = status();
+    const subject = props.tx.txid;
+    if (confirmed() && st?.block_height !== undefined && st.block_hash !== undefined) {
+      const height = st.block_height;
       return {
         subject,
-        at: { projected: p.block },
-        aheadVsize: p.aheadVsize,
-        color: feeColor(p.effectiveRate),
+        at: { height, hash: st.block_hash },
         title: "This transaction",
-        detail: aheadShort(p),
+        // Counted from the strip's own tip, which moves on after the page stops following.
+        detail: (top: number) => confirmationsLine(Math.max(1, top - height + 1)),
       };
-    },
-    (mark) => {
-      props.onMark(mark);
-    },
-  );
-  onCleanup(() => props.onMark(undefined));
+    }
+    const p = mempool()?.position;
+    if (!p || props.liveness === "off") return undefined;
+    return {
+      subject,
+      at: { projected: p.block },
+      aheadVsize: p.aheadVsize,
+      color: feeColor(p.effectiveRate),
+      title: "This transaction",
+      detail: aheadShort(p),
+    };
+  });
+  onSettled(() => props.onMark(mark));
   /** Why there is no place in the queue to show, in a few words. */
   const unplaced = () =>
     props.liveness === "off"
