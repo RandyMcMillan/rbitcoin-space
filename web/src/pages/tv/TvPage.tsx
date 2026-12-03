@@ -5,6 +5,7 @@ import { type Accessor, createEffect, createMemo, createSignal, onCleanup, Show 
 import { Link } from "../../components/Link";
 import { BlockStrip } from "../../components/strip/BlockStrip";
 import { LiveIndicator } from "../../components/strip/LiveIndicator";
+import { motion } from "../../components/strip/motion";
 import { nodeSilent } from "../../components/strip/PageStrip";
 import { useNow } from "../../lib/clock";
 import { createBlockFeed } from "../../lib/feeds";
@@ -14,6 +15,8 @@ import { useNetwork, usePageTitle } from "../../lib/page";
 import { SITE_NAME } from "../../lib/site";
 import { Logo } from "../../shell/Logo";
 import { createFees } from "../home/fees";
+import { KioskMode } from "./KioskMode";
+import { nudge } from "./kiosk";
 import { createHistory, MempoolChart } from "./MempoolChart";
 import { Rail } from "./Rail";
 import { createTvMempool } from "./live";
@@ -108,9 +111,26 @@ function Tv(props: { network: Network; stage: Accessor<boolean> }) {
     },
   );
 
+  // Each block shifts the stage a pixel or two against burn-in: a jump, not a movement. It comes
+  // once the new-block sequence is over, in a task of its own: moved in the strip's flush, between
+  // its two measures of every tile, it would set each tile a pixel off and glide the still ones.
+  // Blocks that come together cross 3 staggers apart after the first's --dur-block: twice that
+  // holds for up to seven at once, and a tip that moves again starts the wait over.
+  const [blocksSeen, setBlocksSeen] = createSignal(0);
+  createEffect(tip, (at, before) => {
+    if (before === undefined || at === undefined || at === before) return undefined;
+    const after = setTimeout(() => setBlocksSeen((n) => n + 1), motion().block * 2);
+    return () => clearTimeout(after);
+  });
+  const offset = () => nudge(blocksSeen());
+
   return (
     <div class={["tv", { "tv--stage": props.stage() }]}>
-      <div class="tv__stage">
+      <KioskMode network={props.network} tip={tip} />
+      <div
+        class="tv__stage"
+        style={{ "--tv-nudge-x": `${offset()[0]}px`, "--tv-nudge-y": `${offset()[1]}px` }}
+      >
         <div class="tv-bar">
           <h1 class="visually-hidden">TV view</h1>
           <Link class="brand tap tv-bar__brand" href={paths.home()}>
