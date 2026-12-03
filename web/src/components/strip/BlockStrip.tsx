@@ -117,6 +117,14 @@ export function BlockStrip(props: {
   quiet?: boolean;
   /** The tile the page is about, outlined and tagged, and brought into view. */
   mark?: Accessor<StripMark | undefined>;
+  /**
+   * The strip stands still across its page's width (the TV view's stage, which sets it only where
+   * its four projected tiles and a few mined ones fit): no scrolling, no dragging, the keys kept
+   * to the tiles in view, nothing loaded past them, and its "now" line where the page continues it.
+   */
+  fit?: boolean;
+  /** False when the page shows the live indicator itself; blocks are still announced. */
+  indicator?: boolean;
 }) {
   const now = useNow();
   const [shown, setShown] = createSignal<Block[]>();
@@ -169,6 +177,9 @@ export function BlockStrip(props: {
     const first = top();
     return first === undefined ? 0 : first - floor() + 1;
   };
+  // A fitted strip never scrolls: one tile beyond its edge is enough, and nothing loads ahead.
+  const overscan = () => (props.fit === true ? 1 : OVERSCAN);
+  const loadAhead = () => (props.fit === true ? 1 : LOAD_AHEAD);
   const want = createMemo<Want | undefined>(
     () => {
       const s = seen();
@@ -176,8 +187,8 @@ export function BlockStrip(props: {
       const first = top();
       if (!s || tip === undefined || first === undefined) return undefined;
       return {
-        top: first - Math.max(0, s[0] - OVERSCAN),
-        bottom: Math.max(floor(), first - s[1] - LOAD_AHEAD),
+        top: first - Math.max(0, s[0] - overscan()),
+        bottom: Math.max(floor(), first - s[1] - loadAhead()),
         middle: first - Math.round((s[0] + s[1]) / 2),
         tip,
       };
@@ -204,8 +215,8 @@ export function BlockStrip(props: {
     return laneSlots({
       tip,
       // Before layout, the live list's tiles; after, the view and a few beyond each edge.
-      from: s ? s[0] - OVERSCAN : 0,
-      to: s ? s[1] + OVERSCAN : STRIP_MAX - 1,
+      from: s ? s[0] - overscan() : 0,
+      to: s ? s[1] + overscan() : STRIP_MAX - 1,
       count: n,
       capped: capped(),
       // The newest stays too, so "back to now" always has a tile to give focus to; and a focused
@@ -319,7 +330,7 @@ export function BlockStrip(props: {
   let settleNew = false;
   let scroller: HTMLDivElement | undefined;
   /** Its `stop` ends a mouse flick's glide, so it cannot carry on over a scroll from here. */
-  const drag = dragScroll();
+  const drag = dragScroll(() => props.fit === true);
   let lane: HTMLOListElement | undefined;
   let upcoming: HTMLDivElement | undefined;
   let next: HTMLDivElement | undefined;
@@ -436,6 +447,7 @@ export function BlockStrip(props: {
       interrupt();
       settleNew = !document.hidden;
       show();
+      queueMicrotask(keepFocusSeen);
       return;
     }
     // First: where everything is now, mid-animation included.
@@ -481,8 +493,34 @@ export function BlockStrip(props: {
     settleNew = !crossingNow;
     show();
     // Solid has updated the DOM by the time this runs, and the browser has not painted yet.
-    queueMicrotask(() => sequence(first, from, out, oldTip));
+    queueMicrotask(() => {
+      // Measured where the tiles end up, before the sequence plays them in from where they were.
+      keepFocusSeen();
+      sequence(first, from, out, oldTip);
+    });
   });
+
+  /**
+   * A fitted strip cannot scroll to its focused tile: when a new block pushes that tile past the
+   * edge, focus moves to the last tile still seen. Focus elsewhere on the page is left alone.
+   */
+  function keepFocusSeen() {
+    if (props.fit !== true || !lane || !scroller) return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !lane.contains(active)) return;
+    const v = scroller.getBoundingClientRect();
+    const whole = (el: Element) => {
+      const r = el.getBoundingClientRect();
+      return r.left >= v.left - 1 && r.right <= v.right + 1;
+    };
+    if (whole(active)) return;
+    // Newest first: the last one whole is the oldest still in view.
+    let last: HTMLElement | undefined;
+    for (const el of lane.querySelectorAll<HTMLElement>(":scope > li[data-height] a")) {
+      if (whole(el)) last = el;
+    }
+    last?.focus({ preventScroll: true });
+  }
 
   function sequence(
     first: Map<string, DOMRect>,
@@ -819,7 +857,14 @@ export function BlockStrip(props: {
     if (step === 0) return;
     e.preventDefault();
     const to = Number(li.dataset["height"]) + step;
-    lane?.querySelector<HTMLElement>(`:scope > li[data-height="${to}"] a`)?.focus();
+    const beside = lane?.querySelector<HTMLElement>(`:scope > li[data-height="${to}"] a`);
+    // A fitted strip cannot scroll a tile into view: focus stays among the tiles that are seen.
+    if (beside && props.fit === true && scroller) {
+      const r = beside.getBoundingClientRect();
+      const v = scroller.getBoundingClientRect();
+      if (r.left < v.left - 1 || r.right > v.right + 1) return;
+    }
+    beside?.focus();
   };
   onSettled(() => {
     layout();
@@ -881,7 +926,13 @@ export function BlockStrip(props: {
 
   return (
     <section
-      class={["block-strip", { "block-strip--marking": props.mark !== undefined }]}
+      class={[
+        "block-strip",
+        {
+          "block-strip--marking": props.mark !== undefined,
+          "block-strip--fit": props.fit === true,
+        },
+      ]}
       aria-labelledby="strip-title"
     >
       <div class="block-strip__head wrap">
@@ -914,7 +965,7 @@ export function BlockStrip(props: {
             <span aria-hidden="true">←</span> Now
           </button>
         </Show>
-        <Show when={!props.quiet}>
+        <Show when={!props.quiet && props.indicator !== false}>
           <LiveIndicator status={props.status} stale={props.stale} />
         </Show>
       </div>

@@ -34,6 +34,14 @@ export interface Feed<T> {
 
 const isAbort = (e: unknown) => e instanceof DOMException && e.name === "AbortError";
 
+let receipts = 0;
+/**
+ * The next number in the order readings were taken, across every feed: a socket message when it
+ * arrives, an HTTP answer when it was asked. Of two readings of one thing from different
+ * transports, the one with the larger number is the newer.
+ */
+export const receipt = (): number => ++receipts;
+
 /**
  * The mined blocks, newest first. Loaded over HTTP, then kept current from the `blocks` topic.
  * A gap, a `resync` that disagrees, and a reconnect all fetch the list again; while the socket is
@@ -190,49 +198,70 @@ export function createPoll<T>(
   valid: (v: unknown) => v is T,
   /** Polls only while this is true, and at once when it becomes true. */
   enabled: Accessor<boolean> = () => true,
-): Feed<T> {
+): Feed<T> & { received: Accessor<number> } {
   const [data, setData] = createSignal<T>();
   const [error, setError] = createSignal<unknown>();
+  /** When `data` was asked for, as a {@link receipt}; 0 before any has come. */
+  const [received, setReceived] = createSignal(0);
   let controller: AbortController | undefined;
   let lastAt = Number.NEGATIVE_INFINITY;
+  /** An ask is out and has not settled. */
+  let asking = false;
 
-  const refresh = () => {
+  /** `cached` only for the first ask and the timer's: a caller's refresh follows an event. */
+  const ask = (cached: boolean) => {
     controller?.abort();
     const c = new AbortController();
     controller = c;
     lastAt = Date.now();
-    fetchApi<unknown>(network, path, { signal: c.signal, cached: true }).then(
+    asking = true;
+    // An answer counts as of when it was asked: what reached the page meanwhile is newer.
+    const at = receipt();
+    fetchApi<unknown>(network, path, { signal: c.signal, cached }).then(
       (v) => {
         if (c.signal.aborted) return;
+        asking = false;
         if (valid(v)) {
           setData(() => v);
+          setReceived(at);
           setError(undefined);
         } else {
           setError(new Error("unexpected reply"));
         }
       },
       (e: unknown) => {
-        if (!c.signal.aborted && !isAbort(e)) setError(e);
+        if (c.signal.aborted || isAbort(e)) return;
+        asking = false;
+        setError(e);
       },
     );
   };
+  // A copy from the browser's cache may predate the event (docs/FRONTEND.md "Following live data").
+  const refresh = () => ask(false);
 
   const due = () => {
     const never = lastAt === Number.NEGATIVE_INFINITY;
-    if (never || (!document.hidden && Date.now() - lastAt >= everyMs)) refresh();
+    if (never || (!document.hidden && Date.now() - lastAt >= everyMs)) ask(true);
   };
   createEffect(enabled, (on) => {
     if (!on) return undefined;
     due();
     const timer = setInterval(() => {
-      if (!document.hidden) refresh();
+      if (!document.hidden) ask(true);
     }, everyMs);
     document.addEventListener("visibilitychange", due);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", due);
+      // Switched off, an ask still out (or waiting out a refusal) is not wanted either; dropped,
+      // it never answered, so switched on again the poll is due at once (once the tab is shown).
+      if (asking) {
+        controller?.abort();
+        asking = false;
+        lastAt = 0;
+      }
     };
   });
   onCleanup(() => controller?.abort());
-  return { data, error, refresh };
+  return { data, error, refresh, received };
 }
